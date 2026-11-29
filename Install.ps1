@@ -19,7 +19,7 @@ if ($Component -eq 'UI') {
     $packageName = 'bettermake2d-ui'
 }
 if (!$PackagePath) {
-    $PackagePath = Join-Path $PSScriptRoot "$packageName-1.6.0-rh9_0-win.yak"
+    $PackagePath = Join-Path $PSScriptRoot "$packageName-1.6.1-rh9_0-win.yak"
 }
 $package = (Resolve-Path -LiteralPath $PackagePath).Path
 $yak = Join-Path $RhinoSystem 'Yak.exe'

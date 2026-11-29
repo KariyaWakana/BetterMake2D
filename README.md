@@ -1,14 +1,12 @@
-# BetterMake2D 1.6.0
+# BetterMake2D 1.6.1
 
 Rhino 9 for Windows 插件，面向 .NET 10 运行时。V2 从选中的三维几何计算平面可见性，输出按 Rhino 原图层组织的闭合区和线稿。
 
-**v1.6.0** 提供两个独立的 Windows 安装包。主插件提供出图命令，UI 插件提供工具栏和顶部「出图」菜单。用下文的 `BuildDesktopPackage.ps1` 构建两份 Yak。
+**v1.6.1** 提供两个独立的 Windows 安装包。主插件提供出图命令，UI 插件提供工具栏和顶部「出图」菜单。用下文的 `BuildDesktopPackage.ps1` 构建两份 Yak。
 
-[下载安装包](https://github.com/KariyaWakana/BetterMake2D/releases/tag/v1.6.0) · [使用指南](使用指南.md) · [V2 架构设计](v2混合架构设计.md)
+[下载安装包](https://github.com/KariyaWakana/BetterMake2D/releases/tag/v1.6.1) · [使用指南](使用指南.md) · [V2 架构设计](v2混合架构设计.md)
 
-## 主分支更新
-
-以下改动适用于从当前 `main` 源码构建的插件。上方下载链接指向 v1.6.0 发布时的安装包。
+## 1.6.1 更新
 
 - 大场景按预算分档采集和读取快照。超出载荷阈值的 Brep／挤出几何保留轻量原面摘要，需要精确求值时按单个物件回读。网格在前置阶段按画幅裁切。
 - 未选物件参与遮挡时，会提前滤掉不可能遮挡任何出图物件的候选。仅遮挡物件保留深度和必要的接触边界，出图阶段只生成所选物件的填色区和线稿。
@@ -55,7 +53,7 @@ pwsh -File ./RunElevation.ps1 -InputModel './模型.3dm' -ViewName '主立面' -
 
 已有二维图面时，可用 `-SavedDrawingDirectory` 指定包含 `主立面_二维图面.3dm` 的目录，仅执行 `-Svg` 或 `-Ai` 导出。`-PaperScale` 指定纸面比例分母，默认 1000。已有 SVG 也可单独运行 `ExportElevationAi.ps1 -SvgPath <文件> -OutputPath <文件>`。
 
-## 1.6.0 验证结果
+## 1.6.0 性能基线
 
 | 精确模式实测 | 基线 → v1.6.0 墙钟 | 原生 `BrepBrep` | 峰值工作集 / 私有内存 |
 | --- | ---: | ---: | ---: |
