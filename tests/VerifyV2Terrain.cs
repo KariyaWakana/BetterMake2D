@@ -57,7 +57,8 @@ public static class VerifyV2Terrain
             $"A terrain crease or quad diagonal was emitted incorrectly: {string.Join(", ", cliff.Curves.Select(edge => edge.Boundary))}.");
         VerifyWindow(terrain, wall);
         VerifyLongPolygon();
-        return "PASS: native wave mesh and NURBS terrain, inserted round pile, crossing wall, crop and layer-scoped depth, exact long polygon with a hole, and no triangle diagonals.";
+        VerifyOutputSourceBoundary();
+        return "PASS: native wave mesh and NURBS terrain, inserted round pile, crossing wall, crop and layer-scoped depth, exact long polygon with a hole, output-source silhouette preservation, and no triangle diagonals.";
 
         void Run(Input surface, bool mesh)
         {
@@ -157,6 +158,23 @@ public static class VerifyV2Terrain
                 "The exact polygon partition changed ownership or lost the hole.");
         }
         finally { foreach (var piece in pieces) piece.Dispose(); }
+    }
+
+    private static void VerifyOutputSourceBoundary()
+    {
+        using var backdrop = new PlaneSurface(new Plane(new Point3d(0, 0, -5), Vector3d.ZAxis),
+            new Interval(-10, 20), new Interval(-10, 20)).ToBrep();
+        using var building = new PlaneSurface(new Plane(new Point3d(0, 0, 5), Vector3d.ZAxis),
+            new Interval(0, 10), new Interval(0, 6)).ToBrep();
+        using var drawing = V2DrawingSolver.Solve(
+            new[] { new Input(backdrop, "backdrop"), new Input(building, "building") },
+            .01, .04, outputSource: source => source == "building");
+        Require(drawing.Regions.Count == 1 && drawing.Regions[0].Source == "building",
+            $"Expected 1 output building region, got {drawing.Regions.Count}.");
+        double totalLength = drawing.Curves.Where(edge => edge.Source == "building")
+            .Sum(edge => edge.Curve.GetLength());
+        Require(Math.Abs(totalLength - 32.0) < .05,
+            $"Output-source silhouette lines dropped against non-output backdrop: expected perimeter 32, got {totalLength:F3}.");
     }
 
     private static bool Contains(BrepFace face, Point3d point) =>

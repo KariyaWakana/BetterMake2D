@@ -1016,8 +1016,14 @@ internal static class V2DrawingSolver
                 foreach (var chain in chains)
                 {
                     cancel?.Invoke();
-                    int owner = chain.Left >= 0 ? chain.Left : chain.Right;
-                    int neighbor = chain.Left >= 0 && chain.Right >= 0 ? chain.Right : chain.Source.Face;
+                    bool leftOut = Outputs(chain.Left);
+                    bool rightOut = Outputs(chain.Right);
+                    int owner = leftOut ? chain.Left
+                        : rightOut ? chain.Right
+                        : (chain.Left >= 0 ? chain.Left : chain.Right);
+                    int neighbor = owner == chain.Left
+                        ? (chain.Right >= 0 ? chain.Right : chain.Source.Face)
+                        : (chain.Left >= 0 ? chain.Left : chain.Source.Face);
                     var id = faces[owner].Id;
                     if (collectMask && (chain.Left < 0 || chain.Right < 0))
                         foreach (int side in chain.Sides)
@@ -1027,7 +1033,7 @@ internal static class V2DrawingSolver
                             masks.Add(new V2Segment(new Point2d(a.X, a.Y), new Point2d(b.X, b.Y),
                                 chain.Source with { Kind = "Mask" }));
                         }
-                    if (useMasks && chain.Source.Kind == "Mask") continue;
+                    if (!Outputs(owner) || useMasks && chain.Source.Kind == "Mask") continue;
                     drawing.BoundaryEdges += chain.Sides.Length;
                     drawing.SharedChains++;
                     if (chain.Upgraded) drawing.RestoredChains++;
