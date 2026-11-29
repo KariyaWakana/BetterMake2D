@@ -8,7 +8,12 @@ internal sealed record Input(Brep Brep, string Source, bool FromMesh = false) : 
     internal Mesh NativeMesh { get; init; }
     internal V2NativeMesh NativeMeshDepth { get; init; }
     internal bool Opaque { get; init; } = true;
-    internal BoundingBox Bounds => Brep?.GetBoundingBox(false) ?? NativeMeshDepth?.Bounds ?? NativeMesh.GetBoundingBox(false);
+    internal V2Face[] PreparedFaces { get; init; }
+    internal BoundingBox? PreparedBounds { get; init; }
+    internal int PreparedBackfaces { get; init; }
+    internal int FaceCount { get; init; }
+    internal BoundingBox Bounds => PreparedBounds ?? Brep?.GetBoundingBox(false) ??
+        NativeMeshDepth?.Bounds ?? NativeMesh.GetBoundingBox(false);
 
     public void Dispose()
     {

@@ -10,6 +10,16 @@ namespace BetterMake2D;
 
 internal sealed record V2Face(SourceFaceId Id, BrepFace Face, BoundingBox Box, Plane? Plane, bool Mesh)
 {
+    internal V2BrepStore.Address? Stored { get; init; }
+    internal V2DepthIndex.PlanarFootprint Footprint { get; init; }
+    internal bool HasBrep => Face != null || Stored.HasValue;
+    internal V2FaceLease RentFace()
+    {
+        if (Stored is not V2BrepStore.Address address) return new V2FaceLease(Face);
+        var lease = address.Store.Rent(address.Source);
+        try { return new V2FaceLease(lease.Shape.Faces[Id.FaceIndex], lease); }
+        catch { lease.Dispose(); throw; }
+    }
     internal V2NativeMesh Triangles { get; init; }
     internal double ProxyChord { get; init; }
     internal bool Opaque { get; init; } = true;
@@ -87,7 +97,8 @@ internal sealed class V2DepthIndex : IDisposable
             originals.Insert(faces[i].Screen.Grow(searchMargin).Box, i);
             if (faces[i].Triangles != null || !renderHints) continue;
             if (triangles.Count >= triangleBudget) continue;
-            var mesh = faces[i].Face.GetMesh(MeshType.Render);
+            using var native = faces[i].RentFace();
+            var mesh = native.Face.GetMesh(MeshType.Render);
             int before = triangles.Count;
             if (mesh == null)
             {
@@ -194,13 +205,15 @@ internal sealed class V2DepthIndex : IDisposable
         NativeTicks += worker.NativeTicks;
     }
 
-    private BrepFace Face(int id) => copies == null ? faces[id].Face : copies.Get(id);
+    private V2FaceLease Face(int id) => copies == null || faces[id].Stored.HasValue
+        ? faces[id].RentFace() : new V2FaceLease(copies.Get(id));
 
     internal double DepthAt(int index, Point2d point)
     {
         var entry = faces[index];
         if (entry.Triangles is V2NativeMesh mesh) return mesh.Depth(point, camera);
-        var face = Face(index);
+        using var native = Face(index);
+        var face = native.Face;
         if (face == null) return double.NegativeInfinity;
         if (entry.Plane is Plane plane && OnPlane(plane, point) is Point3d location)
         {
@@ -327,7 +340,8 @@ internal sealed class V2DepthIndex : IDisposable
                     ManagedPlaneChecks++;
                 else
                 {
-                    var face = Face(i);
+                    using var native = Face(i);
+                    var face = native.Face;
                     if (face.ClosestPoint(projected, out double u, out double v) &&
                         face.PointAt(u, v).DistanceTo(projected) <= fit &&
                         face.IsPointOnFace(u, v, fit * .01) != PointFaceRelation.Exterior &&
@@ -346,7 +360,8 @@ internal sealed class V2DepthIndex : IDisposable
                 }
                 query ??= new LineCurve(camera.ViewRay(point));
                 NativeQueries++;
-                bool ok = Intersection.CurveBrepFace(query, Face(i), fit * .02, out var overlaps, out var points);
+                using var native = Face(i);
+                bool ok = Intersection.CurveBrepFace(query, native.Face, fit * .02, out var overlaps, out var points);
                 if (!ok || overlaps is { Length: > 0 })
                     uncertainDepth = Math.Max(uncertainDepth, entry.Box.Max.Z);
                 foreach (var overlap in overlaps ?? Array.Empty<Curve>()) overlap.Dispose();
@@ -413,7 +428,12 @@ internal sealed class V2DepthIndex : IDisposable
         if (entry.Plane is not Plane plane || !camera.Perspective && Math.Abs(plane.Normal.Z) < .01) return false;
         if (!footprintRead[index])
         {
-            footprints[index] = PlanarFootprint.Read(Face(index), camera.Perspective ? plane : null, fit);
+            if (entry.Stored.HasValue) footprints[index] = entry.Footprint;
+            else
+            {
+                using var native = Face(index);
+                footprints[index] = PlanarFootprint.Read(native.Face, camera.Perspective ? plane : null, fit);
+            }
             footprintRead[index] = true;
         }
         var footprint = footprints[index];
@@ -435,7 +455,7 @@ internal sealed class V2DepthIndex : IDisposable
         return true;
     }
 
-    private sealed class PlanarFootprint
+    internal sealed class PlanarFootprint
     {
         private readonly (Point2d[] Points, bool Outer)[] loops;
 
@@ -556,7 +576,8 @@ internal sealed class V2DepthIndex : IDisposable
 
     private Vector3d SurfaceNormal(int index, Point3d hit, double tolerance, bool interior)
     {
-        var face = Face(index);
+        using var native = Face(index);
+        var face = native.Face;
         if (face == null || !face.ClosestPoint(hit, out double u, out double v) ||
             face.PointAt(u, v).DistanceTo(hit) > tolerance ||
             interior && face.IsPointOnFace(u, v, tolerance) != PointFaceRelation.Interior)
@@ -588,7 +609,7 @@ internal sealed class V2DepthIndex : IDisposable
         var first = faces[a];
         var second = faces[b];
         var overlap = first.Screen.Intersection(second.Screen);
-        if (!overlap.HasArea || first.Face == null || second.Face == null ||
+        if (!overlap.HasArea || !first.HasBrep || !second.HasBrep ||
             first.Triangles != null || second.Triangles != null)
             return false;
 
@@ -596,8 +617,10 @@ internal sealed class V2DepthIndex : IDisposable
         bounds.Union(second.Box);
         double scale = Math.Max(1, Math.Max(bounds.Min.DistanceTo(Point3d.Origin), bounds.Max.DistanceTo(Point3d.Origin)));
         double tolerance = Math.Max(fit * 1e-5, 128 * 2.220446049250313e-16 * scale);
-        using var surfaceA = Face(a).UnderlyingSurface();
-        using var surfaceB = Face(b).UnderlyingSurface();
+        using var nativeA = Face(a);
+        using var nativeB = Face(b);
+        using var surfaceA = nativeA.Face.UnderlyingSurface();
+        using var surfaceB = nativeB.Face.UnderlyingSurface();
         if (GeometryBase.GeometryEquals(surfaceA, surfaceB) ||
             V2AnalyticSupport.Same(surfaceA, surfaceB, bounds.Diagonal.Length, tolerance))
             return true;
@@ -651,7 +674,8 @@ internal sealed class V2DepthIndex : IDisposable
         var entry = faces[index];
         double area = 0;
         int windingBound = 0;
-        var face = Face(index);
+        using var native = Face(index);
+        var face = native.Face;
         if (face == null) return double.PositiveInfinity;
         foreach (var loop in face.Loops)
         {

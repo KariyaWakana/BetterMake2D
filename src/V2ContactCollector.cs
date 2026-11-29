@@ -9,7 +9,8 @@ namespace BetterMake2D;
 
 internal sealed class V2ContactCollector(V2Face[] faces, V2Drawing drawing, IProjectionCamera camera,
     V2ClipPlanes clips, V2HiZ hiZ, V2SurfaceBounds surfaceBounds, V2PlanarContact planarContact,
-    double tolerance, Action cancel, Action<string> progress, Action<string, TimeSpan> addTime)
+    double tolerance, Action cancel, Action<string> progress, Action<string, TimeSpan> addTime,
+    Func<string, bool> outputSource = null)
 {
     internal void Read(int[] members, int[] contactMembers, int? background, V2TileSchedule tileSchedule,
         Action<Curve, int, int> emit, V2LazyContact lazy = null,
@@ -35,7 +36,8 @@ internal sealed class V2ContactCollector(V2Face[] faces, V2Drawing drawing, IPro
         bool batchRejected = false;
         using var contactBatch = new V2ContactBatch(lanes, id =>
         {
-            var face = faces[id].Face;
+            using var native = faces[id].RentFace();
+            var face = native.Face;
             return face.Brep.Faces.Count == 1 ? face.Brep.DuplicateBrep() : face.DuplicateFace(false);
         }, tolerance * .1);
         try
@@ -74,12 +76,17 @@ internal sealed class V2ContactCollector(V2Face[] faces, V2Drawing drawing, IPro
                 long broad = Stopwatch.GetTimestamp();
                 var a = faces[i];
                 var b = faces[j];
+                if (outputSource != null && !outputSource(a.Id.Source) && !outputSource(b.Id.Source))
+                {
+                    drawing.OcclusionOnlyContactPrunes++;
+                    return;
+                }
                 var overlap = a.Screen.Intersection(b.Screen);
                 var common = BoundingBox.Intersection(a.Box, b.Box);
                 try
                 {
                     if (!overlap.HasArea ||
-                        a.Id.Source == b.Id.Source && a.Face != null && b.Face != null && Adjacent(i, j))
+                        a.Id.Source == b.Id.Source && a.HasBrep && b.HasBrep && Adjacent(i, j))
                         return;
                     if (V2DrawingSolver.Behind(a, b, overlap, tolerance, camera) || V2DrawingSolver.Behind(b, a, overlap, tolerance, camera))
                     {
@@ -323,7 +330,8 @@ internal sealed class V2ContactCollector(V2Face[] faces, V2Drawing drawing, IPro
                         if (a.Plane.HasValue != b.Plane.HasValue)
                         {
                             var planar = a.Plane ?? b.Plane.Value;
-                            var curved = a.Plane.HasValue ? b.Face : a.Face;
+                            using var curvedLease = (a.Plane.HasValue ? b : a).RentFace();
+                            var curved = curvedLease.Face;
                             if (V2MixedContact.NearTangent(curved, planar, curves, tolerance))
                             {
                                 long refinement = Stopwatch.GetTimestamp();
@@ -349,9 +357,15 @@ internal sealed class V2ContactCollector(V2Face[] faces, V2Drawing drawing, IPro
 
             bool Adjacent(int i, int j)
             {
-                var a = neighborsByFace[i] ??= faces[i].Face.AdjacentEdges().ToHashSet();
-                var b = neighborsByFace[j] ??= faces[j].Face.AdjacentEdges().ToHashSet();
+                var a = neighborsByFace[i] ??= ReadEdges(i);
+                var b = neighborsByFace[j] ??= ReadEdges(j);
                 return a.Overlaps(b);
+
+                HashSet<int> ReadEdges(int id)
+                {
+                    using var native = faces[id].RentFace();
+                    return native.Face.AdjacentEdges().ToHashSet();
+                }
             }
         }
         finally
@@ -402,11 +416,12 @@ internal sealed class V2ContactCollector(V2Face[] faces, V2Drawing drawing, IPro
                 used.AddFirst(hit);
                 return hit.Value.Shape;
             }
-            var face = faces[index].Face;
+            using var native = faces[index].RentFace();
+            var face = native.Face;
             var parent = face.Brep;
-            if (parent.Faces.Count == 1) { Hits++; return whole[index] = parent; }
+            if (!faces[index].Stored.HasValue && parent.Faces.Count == 1) { Hits++; return whole[index] = parent; }
             Misses++;
-            var shape = face.DuplicateFace(false);
+            var shape = parent.Faces.Count == 1 ? parent.DuplicateBrep() : face.DuplicateFace(false);
             long cost = (long)shape.MemoryEstimate();
             entries.Add(index, used.AddFirst((index, shape, cost)));
             bytes += cost;

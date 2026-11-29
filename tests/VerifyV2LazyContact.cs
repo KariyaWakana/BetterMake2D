@@ -130,7 +130,7 @@ public static class VerifyV2LazyContact
     }
 
     // A quadratic Bézier section evaluates to z = 1 - (x - center)^2.
-    private static Brep Ribbon(double center)
+    internal static Brep Ribbon(double center)
     {
         double start = 1 - center * center;
         double end = Width - center;

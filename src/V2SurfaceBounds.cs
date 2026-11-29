@@ -101,9 +101,10 @@ internal sealed class V2SurfaceBounds
         for (int i = 0; i < faces.Length; i++)
         {
             cancel?.Invoke();
-            if (faces[i].Face == null || faces[i].Plane.HasValue || faces[i].Triangles != null) continue;
-            var quads = faces[i].Face.GetMesh(MeshType.Render) == null ? new List<Quad>() : null;
-            boxes[i] = Build(faces[i], tolerance, budget: patchBudget, hints: quads);
+            if (!faces[i].HasBrep || faces[i].Plane.HasValue || faces[i].Triangles != null) continue;
+            using var native = faces[i].RentFace();
+            var quads = native.Face.GetMesh(MeshType.Render) == null ? new List<Quad>() : null;
+            boxes[i] = Build(faces[i], native.Face, tolerance, budget: patchBudget, hints: quads);
             if (quads is { Count: > 0 } && boxes[i] != null) hints[i] = quads.ToArray();
         }
     }
@@ -204,7 +205,7 @@ internal sealed class V2SurfaceBounds
 
     internal bool SeparatedOnRenderAxis(int a, int b, V2Face[] faces, double tolerance)
     {
-        if (faces[a].Face == null || faces[b].Face == null || boxes[a] == null && boxes[b] == null)
+        if (!faces[a].HasBrep || !faces[b].HasBrep || boxes[a] == null && boxes[b] == null)
             return false;
         var first = Axis(a);
         if (On(first)) return true;
@@ -241,7 +242,8 @@ internal sealed class V2SurfaceBounds
         {
             if (meshAxes[id] is Vector3d axis) return axis;
             axis = Vector3d.Zero;
-            var mesh = faces[id].Face.GetMesh(MeshType.Render);
+            using var native = faces[id].RentFace();
+            var mesh = native.Face.GetMesh(MeshType.Render);
             if (mesh != null)
             {
                 double largest = 0;
@@ -267,7 +269,7 @@ internal sealed class V2SurfaceBounds
 
     internal bool SeparatedByContactTree(int a, int b, V2Face[] faces, double tolerance)
     {
-        if (faces[a].Face == null || faces[b].Face == null) return false;
+        if (!faces[a].HasBrep || !faces[b].HasBrep) return false;
         if (faces[a].Plane is Plane p)
             return Read(b) is ContactTree other && PlaneClear(other, p, Planar(a, p), 0);
         if (faces[b].Plane is Plane q)
@@ -319,7 +321,8 @@ internal sealed class V2SurfaceBounds
         V2OrientedBounds Planar(int id, Plane plane)
         {
             if (planarBounds[id] is V2OrientedBounds cached) return cached;
-            var face = faces[id].Face;
+            using var native = faces[id].RentFace();
+            var face = native.Face;
             using var rim = face.OuterLoop?.To3dCurve();
             planarBounds[id] = default(V2OrientedBounds);
             if (rim == null || !rim.IsClosed) return default;
@@ -347,10 +350,11 @@ internal sealed class V2SurfaceBounds
             if (contactLeafBudget < 256 || faces[id].Plane.HasValue || boxes[id] == null) return null;
             // Refine the original positive-weight hull. A render-mesh gap alone
             // cannot bound an unsampled bulge of a trimmed NURBS face.
-            var patches = Build(faces[id], tolerance, 256, 7);
+            using var native = faces[id].RentFace();
+            var patches = Build(faces[id], native.Face, tolerance, 256, 7);
             if (patches == null || patches.Length <= boxes[id].Length) return null;
             contactLeafBudget -= patches.Length;
-            var mesh = faces[id].Face.GetMesh(MeshType.Render);
+            var mesh = native.Face.GetMesh(MeshType.Render);
             var meshBounds = mesh?.GetBoundingBox(false) ?? BoundingBox.Empty;
             var nodes = new List<ContactNode>();
             Partition(0, patches.Length);
@@ -387,9 +391,9 @@ internal sealed class V2SurfaceBounds
         a.Min.Y <= b.Max.Y + pad && b.Min.Y <= a.Max.Y + pad &&
         a.Min.Z <= b.Max.Z + pad && b.Min.Z <= a.Max.Z + pad;
 
-    private static Patch[] Build(V2Face entry, double tolerance, int budget = PatchBudget, int maxDepth = 4, List<Quad> hints = null)
+    private static Patch[] Build(V2Face entry, BrepFace native, double tolerance, int budget = PatchBudget, int maxDepth = 4, List<Quad> hints = null)
     {
-        using var nurbs = entry.Face.ToNurbsSurface();
+        using var nurbs = native.ToNurbsSurface();
         if (nurbs == null) return null;
         var u = Spans(nurbs.KnotsU, nurbs.OrderU);
         var v = Spans(nurbs.KnotsV, nurbs.OrderV);

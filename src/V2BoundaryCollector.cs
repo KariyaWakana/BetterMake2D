@@ -18,17 +18,19 @@ internal sealed class V2BoundaryCollector(V2Face[] faces, V2Drawing drawing, IPr
     internal IEnumerable<V2Segment> Read(int i, V2ProjectedCurves originals,
         Dictionary<(string Source, int Edge), int> edgeIds, Dictionary<int, Line> meshRims,
         V2HiddenSources hiddenSources, V2TangentEdges tangencies, Action<int, Curve> rememberSilhouette,
-        Action<int, BrepEdge> rememberTrim = null, Action<string> sample = null)
+        Action<int, int> rememberTrim = null, Action<string> sample = null, bool includeMeshCreases = true)
     {
         var face = faces[i];
+        using var native = face.RentFace();
+        var originalFace = native.Face;
         var segments = new List<V2Segment>();
         if (face.Triangles is V2NativeMesh mesh)
         {
             long begin = Stopwatch.GetTimestamp();
-            var proxyEdges = face.ProxyChord > 0 ? face.Face.AdjacentEdges()
-                .Select(edge => face.Face.Brep.Edges[edge]).Where(edge => edge.Valence == EdgeAdjacency.Interior).ToArray()
+            var proxyEdges = face.ProxyChord > 0 ? originalFace.AdjacentEdges()
+                .Select(edge => originalFace.Brep.Edges[edge]).Where(edge => edge.Valence == EdgeAdjacency.Interior).ToArray()
                 : Array.Empty<BrepEdge>();
-            foreach (var rim in mesh.Rims(Math.Max(Math.PI / 6, angle), cancel, camera.Perspective))
+            foreach (var rim in mesh.Rims(Math.Max(Math.PI / 6, angle), cancel, camera.Perspective, includeMeshCreases))
             {
                 MeshLine(new Line(rim.A, rim.B), rim.Kind);
             }
@@ -64,7 +66,7 @@ internal sealed class V2BoundaryCollector(V2Face[] faces, V2Drawing drawing, IPr
         using var detached = detachOriginals ? new CurveScope() : null;
         var trims = new List<(Curve Edge, int Curve)>();
         var readEdges = new HashSet<int>();
-        foreach (var loop in face.Face.Loops)
+        foreach (var loop in originalFace.Loops)
             foreach (var trim in loop.Trims)
                 if (trim.Edge is BrepEdge edge && readEdges.Add(edge.EdgeIndex))
                 {
@@ -82,7 +84,7 @@ internal sealed class V2BoundaryCollector(V2Face[] faces, V2Drawing drawing, IPr
                         {
                             int curve = segments[j].Source.CurveId;
                             if (curve == recorded || !originals.ContainsKey(curve)) continue;
-                            rememberTrim(curve, edge);
+                            rememberTrim(curve, edge.EdgeIndex);
                             recorded = curve;
                         }
                     }
@@ -91,7 +93,7 @@ internal sealed class V2BoundaryCollector(V2Face[] faces, V2Drawing drawing, IPr
                 }
         sample?.Invoke("boundary: original trims");
         if (!face.Plane.HasValue && !face.Mesh)
-            foreach (var curve in V2Silhouettes.Read(face.Face, camera, tolerance * .05, Math.Min(angle, .001), start =>
+            foreach (var curve in V2Silhouettes.Read(originalFace, camera, tolerance * .05, Math.Min(angle, .001), start =>
             {
                 drawing.SilhouetteCalls++;
                 measure("Rhino silhouette", start);
@@ -116,7 +118,7 @@ internal sealed class V2BoundaryCollector(V2Face[] faces, V2Drawing drawing, IPr
         var sections = clips.Crossing(face.Box).ToArray();
         if (sections.Length > 0)
         {
-            using var original = face.Face.DuplicateFace(false);
+            using var original = originalFace.DuplicateFace(false);
             foreach (var plane in sections)
             {
                 if (face.Plane is Plane planar && Math.Abs(planar.Normal * plane.Normal) > 1 - 1e-12) continue;

@@ -33,6 +33,7 @@ internal static class V2MeshContact
     internal static void Intersect(V2NativeMesh terrain, V2Face other, Brep support,
         double tolerance, Action cancel, Action<Curve> add)
     {
+        using var native = other.Plane.HasValue && other.Triangles == null ? other.RentFace() : default;
         int count = 0;
         terrain.Visit(other.Box, tolerance, triangle =>
         {
@@ -55,7 +56,7 @@ internal static class V2MeshContact
                 using var section = new LineCurve(line);
                 // A planar face can have arbitrarily shaped trim islands or holes.
                 var stations = new List<double> { section.Domain.T0, section.Domain.T1 };
-                foreach (var loop in other.Face.Loops)
+                foreach (var loop in native.Face.Loops)
                 {
                     using var rim = loop.To3dCurve();
                     if (rim == null) continue;
@@ -64,8 +65,8 @@ internal static class V2MeshContact
                         foreach (var contact in contacts) AddStation(stations, contact);
                 }
                 Split(section, stations, tolerance, point =>
-                    other.Face.ClosestPoint(point, out double u, out double v) &&
-                    other.Face.IsPointOnFace(u, v, tolerance) != PointFaceRelation.Exterior, add);
+                    native.Face.ClosestPoint(point, out double u, out double v) &&
+                    native.Face.IsPointOnFace(u, v, tolerance) != PointFaceRelation.Exterior, add);
                 return;
             }
             var sectionPlane = new Plane(triangle.A, triangle.Normal);

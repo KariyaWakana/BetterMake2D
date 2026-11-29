@@ -32,7 +32,7 @@ internal sealed class V2Drawing : IDisposable
     internal int CurvedRenderFaces, GeneratedHintFaces, GeneratedHintTriangles;
     internal int DepthLanes, ParallelDepthTiles;
     internal int BoundRayPrunes, BoundContactPrunes, ManagedPlaneChecks, PlanarEarlyExits, AdjacencyHits;
-    internal int NativeMeshes, NativeMeshTriangles, MeshContactPairs;
+    internal int NativeMeshes, NativeMeshTriangles, MeshContactPairs, OcclusionOnlyContactPrunes;
     internal int ProxyFaces, ProxyTriangles;
     internal int SourceMeshTriangles, RejectedViewTriangles;
     internal int LargestClusterFaces, LargestClusterSegments, LargestClusterCells;
@@ -79,14 +79,16 @@ internal static class V2DrawingSolver
         Func<string, bool> hiddenSourceFilter = null, Func<string, string> lineLayerOf = null, bool reportTileTotal = false,
         bool renderMeshHints = true, V2Accuracy accuracy = V2Accuracy.Exact,
         bool? spillDuringBoundaryCollection = null, Action<string> profileMemory = null,
-        Action<V2PlanarArrangement> inspectStitched = null, Action releaseInputs = null)
+        Action<V2PlanarArrangement> inspectStitched = null, Action releaseInputs = null,
+        Func<string, bool> outputSource = null)
     {
         var drawing = new V2Drawing();
-        drawing.SupportFaces = inputs.Sum(input => input.Brep?.Faces.Count ?? 1);
+        drawing.SupportFaces = inputs.Sum(input => input.PreparedFaces != null ? input.FaceCount : input.Brep?.Faces.Count ?? 1);
         drawing.RegisteredFaces = registered?.Values.Sum(indices => indices.Length) ?? drawing.SupportFaces;
         long stage = Stopwatch.GetTimestamp();
         var clips = projection?.Clips ?? new V2ClipPlanes(clipPlanes ?? Array.Empty<Plane>());
         var faces = ReadFaces(inputs, tolerance, focus, cancel, projection, clips, hiddenMode, drawing).ToArray();
+        bool Outputs(int owner) => owner >= 0 && (outputSource?.Invoke(faces[owner].Id.Source) ?? true);
         progress?.Invoke($"BackfaceCulled: {drawing.BackfaceCulled}/{faces.Length + drawing.BackfaceCulled} original faces screened.");
         if (faces.Length == 0) return drawing;
         IProjectionCamera camera = projection ?? new V2ParallelCamera(faces.Min(face => face.Box.Min.Z) - tolerance * 4,
@@ -171,7 +173,7 @@ internal static class V2DrawingSolver
         using var planarContact = new V2PlanarContact(faces, clips, tolerance);
         profileMemory?.Invoke("indices: planar contact");
         var contacts = new V2ContactCollector(faces, drawing, camera, clips, hiZ, surfaceBounds,
-            planarContact, tolerance, cancel, progress, AddTime);
+            planarContact, tolerance, cancel, progress, AddTime, outputSource);
         var backgrounds = Array.Empty<int>();
         var hiddenOverlay = hiddenOnly == null ? null : hiZCovered;
         var groups = focus.HasValue ? Array.Empty<int[]>() : Clusters(faces, imageTolerance, out backgrounds,
@@ -214,7 +216,9 @@ internal static class V2DrawingSolver
             {
                 foreach (var group in groups)
                 {
-                    if (group.Length == 1 && faces[group[0]].Plane.HasValue && clips.Keeps(faces[group[0]].Box) &&
+                    if (outputSource != null && backgrounds.Length == 0 && !group.Any(Outputs)) continue;
+                    if (group.Length == 1 && Outputs(group[0]) &&
+                        faces[group[0]].Plane.HasValue && clips.Keeps(faces[group[0]].Box) &&
                         backgrounds.All(i => !faces[i].Screen.Grow(imageTolerance)
                             .Intersection(faces[group[0]].Screen).HasArea) &&
                         Direct(group[0]))
@@ -315,7 +319,7 @@ internal static class V2DrawingSolver
                         var (owner, _) = index.Classify(middle);
                         if (owner < 0 || hiddenMode == V2HiddenMode.Occluded && faces[owner].Id.Source == faces[i].Id.Source ||
                             !sources.TryPoint(span.Source, middle, along, imageTolerance * .1, out var position, camera) ||
-                            hiddenMode == V2HiddenMode.Occluded && IsBackFace(faces[i].Face, position, camera.Perspective) ||
+                            hiddenMode == V2HiddenMode.Occluded && IsBackFace(faces[i], position, camera.Perspective) ||
                             position.Z >= index.DepthAt(owner, middle) - tolerance * .1 ||
                             !hiddenEdges.Add((keyA, keyB, sharedGrid))) continue;
                         drawing.Curves.Add(new DrawnEdge(new LineCurve(start, end), faces[i].Id.Source,
@@ -338,9 +342,10 @@ internal static class V2DrawingSolver
         {
             var loops = new List<Curve>();
             var original = faces[owner];
+            using var native = original.RentFace();
             try
             {
-                foreach (var loop in original.Face.Loops.OrderBy(loop => loop.LoopType != BrepLoopType.Outer))
+                foreach (var loop in native.Face.Loops.OrderBy(loop => loop.LoopType != BrepLoopType.Outer))
                 {
                     using var model = loop.To3dCurve();
                     var projected = model == null ? null : camera.ProjectCurve(model);
@@ -400,14 +405,15 @@ internal static class V2DrawingSolver
             var meshRims = drawing.NativeMeshes == 0 ? null : new Dictionary<int, Line>();
             var edgeIds = new Dictionary<(string Source, int Edge), int>();
             using var tangencies = new V2TangentEdges(faces, camera, tolerance, angle);
-            bool collectOnDisk = !focus.HasValue && (spillDuringBoundaryCollection ?? members.Length > 50000);
+            bool collectOnDisk = !focus.HasValue && (spillDuringBoundaryCollection ??
+                (members.Length > 50000 || members.Any(id => faces[id].Stored.HasValue)));
             using var sourceSegments = new V2SegmentBuffer(collectOnDisk);
             var segments = sourceSegments;
             using var contactContours = new V2ProjectedCurves();
             var silhouetteSegments = new Dictionary<int, List<int>>();
             var silhouetteSpans = new Dictionary<int, List<(Curve Curve, List<int> Segments)>>();
             var curvedTrimSegments = new Dictionary<int, List<int>>();
-            var curvedTrims = new Dictionary<int, List<(int Curve, BrepEdge Edge, List<int> Segments)>>();
+            var curvedTrims = new Dictionary<int, List<(int Curve, int Edge, List<int> Segments)>>();
             int boundariesRead = 0;
             foreach (int member in members)
             {
@@ -432,9 +438,9 @@ internal static class V2DrawingSolver
                     if (!curvedTrimSegments.TryGetValue(id, out var indexes))
                         curvedTrimSegments.Add(id, indexes = new List<int>());
                     if (!curvedTrims.TryGetValue(member, out var list))
-                        curvedTrims.Add(member, list = new List<(int, BrepEdge, List<int>)>());
+                        curvedTrims.Add(member, list = new List<(int, int, List<int>)>());
                     list.Add((id, edge, indexes));
-                }, sample))
+                }, sample, includeMeshCreases: Outputs(member)))
                 {
                     if (segment.Source.Kind == "Silhouette" &&
                         silhouetteSegments.TryGetValue(segment.Source.CurveId, out var silhouette))
@@ -522,14 +528,16 @@ internal static class V2DrawingSolver
                 void AnchorTrim(int owner)
                 {
                     if (!curvedTrims.TryGetValue(owner, out var rims)) return;
+                    using var native = faces[owner].RentFace();
                     Anchor(model.PointAtStart, model.Domain.Min);
                     Anchor(model.PointAtEnd, model.Domain.Max);
 
                     void Anchor(Point3d end, double contactParameter)
                     {
                         if (!camera.Includes(end)) return;
-                        foreach (var (id, edge, indexes) in rims)
+                        foreach (var (id, edgeIndex, indexes) in rims)
                         {
+                            var edge = native.Face.Brep.Edges[edgeIndex];
                             // Confirm the junction in 3D before splitting the image chord.
                             if (!edge.ClosestPoint(end, out double parameter, tolerance * .1) ||
                                 !originals.TryGetValue(id, out var rim) || !rim.Domain.IncludesParameter(parameter))
@@ -841,7 +849,7 @@ internal static class V2DrawingSolver
                             hiddenMode == V2HiddenMode.Occluded && source.Id.Source == frontFace.Id.Source ||
                             !hiddenSources.TryPoint(span, point, along, Math.Max(fit * 2.5, imageTolerance * .08), out var position, camera) ||
                             position.Z >= front - tolerance * .1 || position.Z < best ||
-                            hiddenMode == V2HiddenMode.Occluded && IsBackFace(source.Face, position, camera.Perspective)) continue;
+                            hiddenMode == V2HiddenMode.Occluded && IsBackFace(source, position, camera.Perspective)) continue;
                         if (position.Z == best && choice.HasValue && choice.Value.Face <= span.Face) continue;
                         (choice, best) = (span, position.Z);
                     }
@@ -882,7 +890,7 @@ internal static class V2DrawingSolver
                 GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
             if (inspection != null) ReportOwnership("after seam cleanup");
             start = Stopwatch.GetTimestamp();
-            var regions = plan.Regions().ToArray();
+            var regions = plan.Regions().Where(region => Outputs(region.Owner)).ToArray();
             progress?.Invoke($"Output topology: {regions.Length} region loops.");
             var chainBySide = new int[plan.EdgeCount * 2];
             var chains = plan.BoundaryChains(chainBySide);
@@ -902,7 +910,8 @@ internal static class V2DrawingSolver
                 {
                     cancel?.Invoke();
                     var chain = chains[i];
-                    if (useMasks || collectMask && (chain.Left < 0 || chain.Right < 0)) continue;
+                    if (useMasks || collectMask && (chain.Left < 0 || chain.Right < 0) ||
+                        !Outputs(chain.Left) && !Outputs(chain.Right)) continue;
                     int id = i;
                     Restore(id);
                 }
@@ -1008,7 +1017,7 @@ internal static class V2DrawingSolver
                 {
                     cancel?.Invoke();
                     int owner = chain.Left >= 0 ? chain.Left : chain.Right;
-                    int neighbor = chain.Right >= 0 && chain.Left >= 0 ? chain.Right : chain.Source.Face;
+                    int neighbor = chain.Left >= 0 && chain.Right >= 0 ? chain.Right : chain.Source.Face;
                     var id = faces[owner].Id;
                     if (collectMask && (chain.Left < 0 || chain.Right < 0))
                         foreach (int side in chain.Sides)
@@ -1083,7 +1092,7 @@ internal static class V2DrawingSolver
 
             bool RetainInterior(int owner, IReadOnlyList<V2SourceSpan> spans) =>
                 spans.Any(span => span.Kind is not ("Mask" or "Audit extent" or V2TiledArrangement.SeamKind) &&
-                    (span.Face == owner && meshRims?.ContainsKey(span.CurveId) == true ||
+                    (span.Face == owner && Outputs(owner) && meshRims?.ContainsKey(span.CurveId) == true ||
                     span.Face != owner && hiddenSources?.Contains(span.CurveId) == true));
 
             void ReportOwnership(string label)
@@ -1159,8 +1168,9 @@ internal static class V2DrawingSolver
 
             void Inspect(V2PlanarArrangement local, HashSet<int> inspected, int face)
             {
-                if (face < 0 || face == background || faces[face].Face == null || !inspected.Add(face)) return;
-                var source = faces[face].Face;
+                if (face < 0 || face == background || !faces[face].HasBrep || !inspected.Add(face)) return;
+                using var native = faces[face].RentFace();
+                var source = native.Face;
                 progress?.Invoke($"{Label(face)} cylinder={source.TryGetCylinder(out _, tolerance * .01)}; trims={source.Loops.Sum(loop => loop.Trims.Count)}.");
                 foreach (string detail in local.InspectBoundary(face)) progress?.Invoke(detail);
             }
@@ -1261,8 +1271,10 @@ internal static class V2DrawingSolver
             drawing.Timing[name] = drawing.Timing.GetValueOrDefault(name) + elapsed;
     }
 
-    private static bool IsBackFace(BrepFace face, Point3d position, bool perspective)
+    private static bool IsBackFace(V2Face source, Point3d position, bool perspective)
     {
+        using var native = source.RentFace();
+        var face = native.Face;
         if (face == null || !face.Brep.IsSolid || !face.ClosestPoint(position, out double u, out double v)) return false;
         var normal = face.UnderlyingSurface().NormalAt(u, v);
         bool reversed = face.OrientationIsReversed ^ (face.Brep.SolidOrientation == BrepSolidOrientation.Inward);
@@ -1315,7 +1327,8 @@ internal static class V2DrawingSolver
             foreach (var face in faces.Where(face => face.Plane.HasValue)
                 .OrderByDescending(face => Rect.From(face.Box).Area).Take(64))
             {
-                var cover = PlanarCover.Create(face.Face, face.Box, fit);
+                using var native = face.RentFace();
+                var cover = PlanarCover.Create(native.Face, face.Box, fit);
                 if (cover != null) covers.Add(cover);
             }
             using var coverage = new CoverageIndex(Rect.From(extent).Grow(fit), covers, fit);
@@ -1326,6 +1339,26 @@ internal static class V2DrawingSolver
             }).ToArray();
         }
         finally { foreach (var cover in covers) cover.Dispose(); }
+    }
+
+    internal static Input PrepareStoredInput(Input input, V2BrepStore store, IProjectionCamera camera, double fit,
+        V2HiddenMode hiddenMode, V2Drawing scratch, Action cancel = null)
+    {
+        int previous = scratch.BackfaceCulled;
+        var scan = ReadFaces(new[] {input}, fit, null, cancel, camera, camera.Clips, hiddenMode, scratch).ToArray();
+        var address = scan.Length == 0 ? (V2BrepStore.Address?)null : store.Add(input.Brep);
+        for (int i = 0; i < scan.Length; i++)
+        {
+            var face = scan[i];
+            var footprint = face.Plane is Plane plane && (camera.Perspective || Math.Abs(plane.Normal.Z) >= .01)
+                ? V2DepthIndex.PlanarFootprint.Read(face.Face, camera.Perspective ? plane : null, fit) : null;
+            scan[i] = face with { Face = null, Stored = address, Footprint = footprint };
+        }
+        return input with
+        {
+            Brep = null, PreparedFaces = scan, PreparedBounds = input.Bounds,
+            PreparedBackfaces = scratch.BackfaceCulled - previous, FaceCount = input.Brep.Faces.Count
+        };
     }
 
     private static IEnumerable<V2Face> ReadFaces(IReadOnlyList<Input> inputs, double fit, SourceFaceId? focus, Action cancel,
@@ -1341,6 +1374,12 @@ internal static class V2DrawingSolver
         foreach (var input in inputs.OrderBy(input => input.Source, StringComparer.Ordinal))
         {
             cancel?.Invoke();
+            if (input.PreparedFaces is { } prepared)
+            {
+                drawing.BackfaceCulled += input.PreparedBackfaces;
+                foreach (var metadata in prepared) yield return metadata;
+                continue;
+            }
             var inputBounds = input.Bounds;
             if (clips.Active && clips.Discards(inputBounds)) continue;
             if (bounds is Rect zone && !zone.Intersection(Bounds(inputBounds).Grow(fit)).HasArea)
@@ -1456,7 +1495,11 @@ internal static class V2DrawingSolver
                     foundNeighbor = true;
                     if (overlap == neighbor && Behind(faces[i], faces[hit.Id], overlap, fit))
                     {
-                        cover ??= PlanarCover.Create(faces[i].Face, faces[i].Box, fit);
+                        if (cover == null)
+                        {
+                            using var native = faces[i].RentFace();
+                            cover = PlanarCover.Create(native.Face, faces[i].Box, fit);
+                        }
                         if (cover?.Covers(neighbor.Grow(fit)) == true) return;
                     }
                     proved = false;

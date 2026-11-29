@@ -90,7 +90,7 @@ internal sealed class V2HiZ
         }
 
         IEnumerable<V2Face> Candidates(bool planar, int count) => faces
-            .Where(face => face.Face != null && face.Opaque && face.Plane.HasValue == planar &&
+            .Where(face => face.HasBrep && face.Opaque && face.Plane.HasValue == planar &&
                 face.Screen.Area >= step * step * (planar ? 16 : 256))
             .OrderByDescending(face => face.Screen.Area).Take(count)
             .OrderByDescending(face => face.Box.Center.Z);
@@ -273,7 +273,8 @@ internal sealed class V2HiZ
         var rings = new List<List<Point3d>>();
         List<Point3d> outer = null;
         double chord = Math.Max(fit * .25, entry.Box.Diagonal.Length * 1e-5);
-        var face = entry.Face;
+        using var native = entry.RentFace();
+        var face = native.Face;
         foreach (var loop in face.Loops)
         {
             if (loop.LoopType is not (BrepLoopType.Outer or BrepLoopType.Inner)) return false;

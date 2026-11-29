@@ -35,6 +35,35 @@ public static class VerifyDesktopDrawing
         terrain.Vertices.Add(19000, 100, 5);
         terrain.Vertices.Add(5000, 100, 5);
         terrain.Faces.AddFace(0, 1, 2, 3);
+        using var crossingTerrain = Mesh.CreateFromPlane(new Plane(new Point3d(0, 0, -4), Vector3d.ZAxis),
+            new Interval(-80, 80), new Interval(-80, 80), 32, 32);
+        var sourceBounds = crossingTerrain.GetBoundingBox(false);
+        var camera = view.Camera(sourceBounds, fit);
+        var packed = new V2NativeMesh(crossingTerrain, null, viewClips: camera.ViewClips);
+        Require(packed.RejectedViewTriangles > packed.SourceTriangles * .9 &&
+            double.IsFinite(packed.Depth(Point2d.Origin, camera)) &&
+            double.IsNegativeInfinity(packed.Depth(new Point2d(11, 0), camera)),
+            $"Parallel desktop frame left large meshes untrimmed ({packed.RejectedViewTriangles}/{packed.SourceTriangles})");
+        Require(!(view with { Crop = false }).Camera(sourceBounds, fit).ViewClips.Active,
+            "Parallel desktop frame remained active when disabled");
+        using (var quad = new Mesh())
+        {
+            quad.Vertices.Add(-11, -3, -1);
+            quad.Vertices.Add(6, -3, 2);
+            quad.Vertices.Add(6, 3, -1);
+            quad.Vertices.Add(-11, 3, 2);
+            quad.Faces.AddFace(0, 1, 2, 3);
+            using var reference = new Mesh();
+            reference.Vertices.AddVertices(quad.Vertices.ToPoint3dArray());
+            var triangles = quad.Faces.ToIntArray(true);
+            for (int i = 0; i < triangles.Length; i += 3)
+                reference.Faces.AddFace(triangles[i], triangles[i + 1], triangles[i + 2]);
+            var actual = new V2NativeMesh(quad, null, viewClips: camera.ViewClips);
+            var expected = new V2NativeMesh(reference, null, viewClips: camera.ViewClips);
+            Require(actual.ExactTriangles().Select(Key).OrderBy(x => x).SequenceEqual(
+                    expected.ExactTriangles().Select(Key).OrderBy(x => x)),
+                "Streamed clipping changed the native diagonal or trimmed topology of a non-planar quad");
+        }
         using (var scene = new File3dm())
         {
             scene.Settings.ModelUnitSystem = UnitSystem.Millimeters;
@@ -43,6 +72,7 @@ public static class VerifyDesktopDrawing
             Add(wall, "Wall", color, true);
             Add(blocker, "Occluder", Color.Black, false);
             Add(terrain, "Terrain", Color.Green, false);
+            Add(crossingTerrain, "Crossing terrain", Color.Green, false);
             Require(scene.Write(Path.Combine(folder, "scene.3dm"), 8), "Could not write fixture");
             void Add(GeometryBase geometry, string source, Color layerColor, bool selected)
             {
@@ -57,6 +87,7 @@ public static class VerifyDesktopDrawing
         File.WriteAllText(Path.Combine(folder, "request.json"), JsonSerializer.Serialize(request));
         var counts = DesktopWorker.Run(folder, request);
         Require(counts.CulledObjects == 1 && counts.Regions == 2, $"Frame cull / visible faces failed {counts}");
+        VerifyOcclusionRoles(fit);
         string presentation = Path.Combine(folder, "presentation.3dm");
         using var drawing = File3dm.Read(Path.Combine(folder, "drawing.3dm"));
         Require(drawing.Objects.All(obj => obj.Attributes.GetUserString("SourceObject") == "Wall"),
@@ -115,6 +146,28 @@ public static class VerifyDesktopDrawing
         }
         catch (OperationCanceledException) { cancelled = true; }
         Require(cancelled, "Snapshot creation continued after cancellation");
+        using var remote = Rectangle(40, -2, 50, 2, 4);
+        using var rear = Rectangle(-5, -2, 5, 2, -4);
+        using var remoteFace = Brep.CreatePlanarBreps(remote, fit).Single();
+        using var rearFace = Brep.CreatePlanarBreps(rear, fit).Single();
+        doc.Objects.AddBrep(remoteFace);
+        doc.Objects.AddBrep(rearFace);
+        string parts = Path.Combine(folder, "parts");
+        Directory.CreateDirectory(parts);
+        var partOptions = options with { All = false, AutoOcclusion = true, Frame = false };
+        using (var last = DesktopData.Snapshot(doc, choice, partOptions, selected, out var partView,
+            partsFolder: parts, archiveBudget: 1))
+        {
+            DesktopSceneStorage.Write(last, Path.Combine(parts, "scene.3dm"));
+            var read = DesktopWorker.ReadScene(parts, new DesktopRequest(partOptions, partView));
+            try
+            {
+                Require(File.Exists(Path.Combine(parts, DesktopSceneIndex.PartName(0))) &&
+                    read.Inputs.Count == 2 && read.Culled == 2 && read.Selected.SetEquals(new[] {picked.ToString()}),
+                    $"Sharded snapshot lost an output source or retained irrelevant occluders ({read.Inputs.Count}, {read.Culled})");
+            }
+            finally { foreach (var item in read.Inputs) item.Dispose(); }
+        }
         string both = Path.Combine(folder, "both.3dm");
         DesktopOutput.CreatePresentation(Path.Combine(folder, "drawing.3dm"), both, DesktopFill.Both, out int hatchFallbacks);
         using var doubleOutput = File3dm.Read(both);
@@ -137,20 +190,71 @@ public static class VerifyDesktopDrawing
         File.WriteAllText(Path.Combine(review, "paper.json"), JsonSerializer.Serialize(new PaperExportSettings(recommendation, false)));
         DesktopWorker.ExportSvg(review);
         Require(File.Exists(guarded), "SVG export after scale choice failed");
-        return $"PASS native preselection, viewport crop and automatic occlusion ({rays} independent rays, zero differences), "
+        return $"PASS native preselection, viewport crop and automatic occlusion ({rays} independent rays, zero differences; " +
+            $"parallel frame rejected {packed.RejectedViewTriangles}/{packed.SourceTriangles} terrain triangles), "
             + "2 hatches with 1 hole and original color, both fill formats, snapshot progress and cancellation, "
-            + "exact tile progress, one Undo, and deferred vector export after size review.";
-        
-        static bool Hit(Brep face, LineCurve ray)
-        {
-            Intersection.CurveBrepFace(ray, face.Faces[0], .00001, out var overlaps, out var hits);
-            foreach (var overlap in overlaps ?? Array.Empty<Curve>()) overlap.Dispose();
-            return hits is { Length: > 0 };
-        }
+            + "exact tile progress, one Undo, deferred vector export, native quad parity and sharded intake with role pruning.";
+
+        static string Key(V2NativeMesh.Triangle triangle) =>
+            string.Join("|", new[] {triangle.A, triangle.B, triangle.C}.OrderBy(point => point).Select(point =>
+                FormattableString.Invariant($"{point.X:R},{point.Y:R},{point.Z:R}")));
 
         static Curve Rectangle(double left, double bottom, double right, double top, double z) =>
             new PolylineCurve(new[] { new Point3d(left, bottom, z), new Point3d(right, bottom, z),
                 new Point3d(right, top, z), new Point3d(left, top, z), new Point3d(left, bottom, z) });
+    }
+
+    private static void VerifyOcclusionRoles(double fit)
+    {
+        using var target = Patch(-5, 5, 0, 0);
+        using var left = Patch(-4, 4, -3, 1.6);
+        using var right = Patch(-4, 4, 2, -4);
+        var items = new[] {new Input(target, "Output"), new Input(left, "Left"), new Input(right, "Right")};
+        using var drawing = V2DrawingSolver.Solve(items, fit, .01, enableHiZ: false, outputSource: source => source == "Output");
+        Require(drawing.OcclusionOnlyContactPrunes == 1 && drawing.Regions.Count > 0 &&
+            drawing.Regions.All(region => region.Source == "Output" && region.Brep.IsValid &&
+                region.Brep.Loops.All(loop => Closed(loop.To3dCurve()))) &&
+            drawing.Curves.All(curve => curve.Source == "Output"),
+            $"Occlusion-only pairs or output escaped the role filter ({drawing.OcclusionOnlyContactPrunes}, {drawing.Regions.Count})");
+        // The two blockers cross within the target footprint, and each also crosses the target depth.
+        for (int i = 0; i < 141; i++)
+        {
+            var point = new Point3d(-5.3 + i * .077, .317, 0);
+            bool expected = point.X > -5 && point.X < 5 &&
+                !(point.X > -4 && point.X < 4 &&
+                    (point.X * .575 - .7 > 0 || -point.X * .75 - 1 > 0));
+            using var ray = new LineCurve(point + Vector3d.ZAxis, point - Vector3d.ZAxis);
+            bool actual = drawing.Regions.Any(region => Hit(region.Brep, ray));
+            Require(expected == actual, $"Role-filtered owner differs at {point}");
+        }
+        using var folded = new Mesh();
+        folded.Vertices.Add(0, 0, 0);
+        folded.Vertices.Add(0, 1, 0);
+        folded.Vertices.Add(-1, 0, 0);
+        folded.Vertices.Add(1, 0, 2);
+        folded.Faces.AddFace(0, 1, 2);
+        folded.Faces.AddFace(1, 0, 3);
+        var mesh = new V2NativeMesh(folded, null);
+        var withCrease = mesh.Rims(Math.PI / 6, null).ToArray();
+        var withoutCrease = mesh.Rims(Math.PI / 6, null, includeCreases: false).ToArray();
+        Require(withCrease.Count(rim => rim.Kind == "MeshCrease") == 1 &&
+            withoutCrease.SequenceEqual(withCrease.Where(rim => rim.Kind != "MeshCrease")),
+            "Removing reference-only mesh creases altered its other boundaries");
+
+        static bool Closed(Curve curve)
+        {
+            using (curve) return curve.IsClosed;
+        }
+        static Brep Patch(double a, double b, double za, double zb) =>
+            Brep.CreateFromCornerPoints(new Point3d(a, -2, za), new Point3d(b, -2, zb),
+                new Point3d(b, 2, zb), new Point3d(a, 2, za), .001);
+    }
+
+    private static bool Hit(Brep face, LineCurve ray)
+    {
+        Intersection.CurveBrepFace(ray, face.Faces[0], .00001, out var overlaps, out var hits);
+        foreach (var overlap in overlaps ?? Array.Empty<Curve>()) overlap.Dispose();
+        return hits is { Length: > 0 };
     }
 
     private static void Require(bool success, string message)

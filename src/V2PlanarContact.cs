@@ -107,7 +107,8 @@ internal sealed class V2PlanarContact(V2Face[] faces, V2ClipPlanes clips, double
             {
                 if (curvedRims.Count == 1024) ClearRims();
                 var collected = new List<(Curve, BoundingBox)>();
-                foreach (var loop in faces[id].Face.Loops)
+                using var native = faces[id].RentFace();
+                foreach (var loop in native.Face.Loops)
                 {
                     var rim = loop.To3dCurve();
                     if (rim != null) collected.Add((rim, rim.GetBoundingBox(true)));
@@ -243,12 +244,14 @@ internal sealed class V2PlanarContact(V2Face[] faces, V2ClipPlanes clips, double
     {
         if (read[id]) return footprints[id];
         read[id] = true;
-        return footprints[id] = Footprint.Read(faces[id].Face, plane);
+        using var native = faces[id].RentFace();
+        return footprints[id] = Footprint.Read(native.Face, plane);
     }
 
     private bool NativeContains(int id, Point3d p)
     {
-        var face = faces[id].Face;
+        using var native = faces[id].RentFace();
+        var face = native.Face;
         return face.ClosestPoint(p, out double u, out double v) &&
             face.IsPointOnFace(u, v, tolerance * .01) != PointFaceRelation.Exterior;
     }

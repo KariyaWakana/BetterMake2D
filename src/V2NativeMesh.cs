@@ -86,19 +86,35 @@ internal sealed class V2NativeMesh
     }
 
     internal V2NativeMesh(Mesh mesh, Action cancel, Transform? placement = null, V2ClipPlanes viewClips = null)
+        : this(mesh, cancel, placement, viewClips, null)
     {
-        vertices = mesh.Vertices.ToPoint3dArray();
-        if (placement is Transform transform && !transform.IsIdentity)
-            for (int i = 0; i < vertices.Length; i++)
-            {
-                if ((i & 65535) == 0) cancel?.Invoke();
-                vertices[i].Transform(transform);
-            }
-        indices = mesh.Faces.ToIntArray(true);
-        SourceTriangles = indices.Length / 3;
+    }
+
+    internal V2NativeMesh(Mesh mesh, Action cancel, Transform? placement, V2ClipPlanes viewClips, Action<string> profile)
+    {
         ViewClips = viewClips ?? V2ClipPlanes.Empty;
-        if (ViewClips.Active && !ViewClips.Keeps(new BoundingBox(vertices)))
-            (vertices, indices, RejectedViewTriangles) = ClipMesh(vertices, indices, ViewClips, cancel);
+        var transform = placement ?? Transform.Identity;
+        var bounds = mesh.GetBoundingBox(false);
+        if (!transform.IsIdentity) bounds.Transform(transform);
+        if (ViewClips.Active && !ViewClips.Keeps(bounds))
+        {
+            profile?.Invoke("before clip");
+            (vertices, indices, SourceTriangles, RejectedViewTriangles) = ClipMesh(mesh, transform, ViewClips, cancel);
+            profile?.Invoke("after clip");
+        }
+        else
+        {
+            vertices = mesh.Vertices.ToPoint3dArray();
+            if (!transform.IsIdentity)
+                for (int i = 0; i < vertices.Length; i++)
+                {
+                    if ((i & 65535) == 0) cancel?.Invoke();
+                    vertices[i].Transform(transform);
+                }
+            indices = mesh.Faces.ToIntArray(true);
+            SourceTriangles = indices.Length / 3;
+        }
+        profile?.Invoke("before index");
         int count = indices.Length / 3;
         order = new int[count];
         int valid = 0;
@@ -115,76 +131,97 @@ internal sealed class V2NativeMesh
         if (valid != count) Array.Resize(ref order, valid);
         nodes = new Node[Math.Max(1, valid / 8 + 1)];
         if (valid != 0) Build(0, valid, cancel);
+        profile?.Invoke("after index");
     }
 
-    private static (Point3d[] Vertices, int[] Indices, int Rejected) ClipMesh(
-        Point3d[] vertices, int[] indices, V2ClipPlanes view, Action cancel)
+    private static (Point3d[] Vertices, int[] Indices, int SourceTriangles, int Rejected) ClipMesh(
+        Mesh mesh, Transform placement, V2ClipPlanes view, Action cancel)
     {
-        var outcodes = new byte[vertices.Length];
-        for (int i = 0; i < vertices.Length; i++)
+        var sourceVertices = mesh.Vertices;
+        var sourceFaces = mesh.Faces;
+        var identity = placement.IsIdentity;
+        var outcodes = new byte[sourceVertices.Count];
+        for (int i = 0; i < outcodes.Length; i++)
         {
             if ((i & 65535) == 0) cancel?.Invoke();
-            outcodes[i] = view.ViewOutcode(vertices[i]);
+            outcodes[i] = view.ViewOutcode(Point(i));
         }
-        var remap = new int[vertices.Length];
+        var remap = new int[outcodes.Length];
         var kept = new List<Point3d>();
         var faces = new List<int>();
         var crossings = new Dictionary<Point3d, int>();
         Span<Point3d> polygon = stackalloc Point3d[V2ClipPlanes.ViewPolygonCapacity];
-        int rejected = 0;
-        for (int i = 0; i + 2 < indices.Length; i += 3)
+        int originalCount = 0, rejected = 0;
+        int faceCount = sourceFaces.Count;
+        for (int i = 0; i < faceCount; i++)
         {
             if ((i & 16383) == 0) cancel?.Invoke();
-            int a = indices[i], b = indices[i + 1], c = indices[i + 2];
-            if ((uint)a >= vertices.Length || (uint)b >= vertices.Length || (uint)c >= vertices.Length)
-                continue;
+            var face = sourceFaces[i];
+            Clip(face.A, face.B, face.C, polygon);
+            if (face.IsQuad) Clip(face.C, face.D, face.A, polygon);
+        }
+        return (kept.ToArray(), faces.ToArray(), originalCount, rejected);
+
+        Point3d Point(int i)
+        {
+            var result = sourceVertices.Point3dAt(i);
+            if (!identity) result.Transform(placement);
+            return result;
+        }
+
+        void Clip(int a, int b, int c, Span<Point3d> polygon)
+        {
+            originalCount++;
+            if ((uint)a >= outcodes.Length || (uint)b >= outcodes.Length || (uint)c >= outcodes.Length) return;
             int combined = outcodes[a] | outcodes[b] | outcodes[c];
             if (combined == 0)
             {
                 faces.Add(Original(a));
                 faces.Add(Original(b));
                 faces.Add(Original(c));
-                continue;
+                return;
             }
             if ((outcodes[a] & outcodes[b] & outcodes[c]) != 0)
             {
                 rejected++;
-                continue;
+                return;
             }
-            polygon[0] = vertices[a];
-            polygon[1] = vertices[b];
-            polygon[2] = vertices[c];
+            var pa = Point(a);
+            var pb = Point(b);
+            var pc = Point(c);
+            polygon[0] = pa;
+            polygon[1] = pb;
+            polygon[2] = pc;
             int count = view.ClipViewTriangle(polygon, combined);
-            if (count == 0) { rejected++; continue; }
-            int first = Index(polygon[0], a, b, c);
+            if (count == 0) { rejected++; return; }
+            int first = Index(polygon[0]);
             for (int j = 1; j + 1 < count; j++)
             {
                 if (Vector3d.CrossProduct(polygon[j] - polygon[0], polygon[j + 1] - polygon[0]).IsZero) continue;
                 faces.Add(first);
-                faces.Add(Index(polygon[j], a, b, c));
-                faces.Add(Index(polygon[j + 1], a, b, c));
+                faces.Add(Index(polygon[j]));
+                faces.Add(Index(polygon[j + 1]));
+            }
+
+            int Index(Point3d point)
+            {
+                if (point == pa) return Original(a, pa);
+                if (point == pb) return Original(b, pb);
+                if (point == pc) return Original(c, pc);
+                if (crossings.TryGetValue(point, out int index)) return index;
+                index = kept.Count;
+                crossings.Add(point, index);
+                kept.Add(point);
+                return index;
             }
         }
-        return (kept.ToArray(), faces.ToArray(), rejected);
 
-        int Original(int i)
+        int Original(int i, Point3d? point = null)
         {
             if (remap[i] != 0) return remap[i] - 1;
-            kept.Add(vertices[i]);
+            kept.Add(point ?? Point(i));
             remap[i] = kept.Count;
             return kept.Count - 1;
-        }
-
-        int Index(Point3d point, int a, int b, int c)
-        {
-            if (point == vertices[a]) return Original(a);
-            if (point == vertices[b]) return Original(b);
-            if (point == vertices[c]) return Original(c);
-            if (crossings.TryGetValue(point, out int i)) return i;
-            i = kept.Count;
-            crossings.Add(point, i);
-            kept.Add(point);
-            return i;
         }
     }
 
@@ -359,7 +396,7 @@ internal sealed class V2NativeMesh
         }
     }
 
-    internal IEnumerable<Rim> Rims(double creaseAngle, Action cancel, bool perspective = false)
+    internal IEnumerable<Rim> Rims(double creaseAngle, Action cancel, bool perspective = false, bool includeCreases = true)
     {
         // Coincident vertex positions share topology even across texture or normal seams.
         var welded = new int[vertices.Length];
@@ -416,7 +453,7 @@ internal sealed class V2NativeMesh
                     positive |= facing > 1e-12;
                     negative |= facing < -1e-12;
                     tangent |= Math.Abs(facing) <= 1e-12;
-                    crease |= first * normal < cosine;
+                    if (includeCreases) crease |= first * normal < cosine;
                 }
                 if (positive && negative || tangent && (positive || negative))
                     yield return new Rim(a, b, "MeshSilhouette");

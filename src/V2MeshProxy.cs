@@ -30,7 +30,7 @@ internal static class V2MeshProxy
             for (int i = 0; i < faces.Length; i++)
             {
                 var face = originals[i];
-                if (face.Face == null || face.Plane.HasValue) continue;
+                if (!face.HasBrep || face.Plane.HasValue) continue;
                 cancel?.Invoke();
                 double scale = camera.ScreenMargin(face.Box, 1 / millimetersPerUnit) * millimetersPerUnit;
                 var diagonal = face.Box.Diagonal;
@@ -77,7 +77,8 @@ internal static class V2MeshProxy
         };
         // On a memory retry, avoid subdivision driven by very long, narrow trim strips.
         if (!parameters.RefineGrid) parameters.GridAspectRatio = 0;
-        using var original = face.Face.DuplicateFace(false);
+        using var native = face.RentFace();
+        using var original = native.Face.DuplicateFace(false);
         var meshes = Mesh.CreateFromBrep(original, parameters);
         try
         {

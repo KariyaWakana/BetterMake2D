@@ -10,7 +10,7 @@ internal sealed class V2TangentEdges(V2Face[] faces, IProjectionCamera camera, d
 {
     private readonly Dictionary<int, int> originals = new();
     private readonly Dictionary<int, (double Start, double End, double Margin)> proxySpans = new();
-    private readonly Dictionary<(string Source, int Edge), (BrepTrim A, BrepTrim B)> smooth = new();
+    private readonly Dictionary<(string Source, int Edge), (int A, int B)> smooth = new();
     private readonly double cosine = Math.Cos(Math.Clamp(angle, 0, Math.PI / 2));
     private Dictionary<string, Brep> detached;
 
@@ -21,8 +21,8 @@ internal sealed class V2TangentEdges(V2Face[] faces, IProjectionCamera camera, d
         var owners = new HashSet<int>();
         foreach (var edge in plan.EnumerateVisibleEdges())
         {
-            if (edge.Left >= 0 && faces[edge.Left].Face != null) owners.Add(edge.Left);
-            if (edge.Right >= 0 && faces[edge.Right].Face != null) owners.Add(edge.Right);
+            if (edge.Left >= 0 && faces[edge.Left].HasBrep && !faces[edge.Left].Stored.HasValue) owners.Add(edge.Left);
+            if (edge.Right >= 0 && faces[edge.Right].HasBrep && !faces[edge.Right].Stored.HasValue) owners.Add(edge.Right);
         }
         // Cleanup can reassign a cell only to an owner already present here.
         // A source with a single visible face cannot supply a two-sided seam.
@@ -84,8 +84,9 @@ internal sealed class V2TangentEdges(V2Face[] faces, IProjectionCamera camera, d
         if (chain.Left < 0 || chain.Right < 0 || chain.Left == chain.Right) return false;
         var left = faces[chain.Left];
         var right = faces[chain.Right];
-        if (left.Face == null || right.Face == null || left.Id.Source != right.Id.Source) return false;
-        var parent = detached == null ? left.Face.Brep : detached.GetValueOrDefault(left.Id.Source);
+        if (!left.HasBrep || !right.HasBrep || left.Id.Source != right.Id.Source) return false;
+        using var native = detached == null || left.Stored.HasValue ? left.RentFace() : default;
+        var parent = native.Face?.Brep ?? detached?.GetValueOrDefault(left.Id.Source);
         if (parent == null) return false;
 
         foreach (int side in chain.Sides)
@@ -104,9 +105,11 @@ internal sealed class V2TangentEdges(V2Face[] faces, IProjectionCamera camera, d
                 if (span.Kind != "Original" || span.Face != chain.Left && span.Face != chain.Right ||
                     !originals.TryGetValue(span.CurveId, out int edgeIndex)) continue;
                 var edge = parent.Edges[edgeIndex];
-                var (first, second) = SmoothTrims(left.Id.Source, parent, edge);
-                if (first == null ||
-                    !(first.Face.FaceIndex == left.Id.FaceIndex && second.Face.FaceIndex == right.Id.FaceIndex ||
+                var (aTrim, bTrim) = SmoothTrims(left.Id.Source, edge);
+                if (aTrim < 0) continue;
+                var first = parent.Trims[aTrim];
+                var second = parent.Trims[bTrim];
+                if (!(first.Face.FaceIndex == left.Id.FaceIndex && second.Face.FaceIndex == right.Id.FaceIndex ||
                       second.Face.FaceIndex == left.Id.FaceIndex && first.Face.FaceIndex == right.Id.FaceIndex)) continue;
                 if (!SameFacing(edge, first, second, span, chord)) continue;
                 proved = true;
@@ -117,16 +120,12 @@ internal sealed class V2TangentEdges(V2Face[] faces, IProjectionCamera camera, d
         return true;
     }
 
-    private (BrepTrim, BrepTrim) SmoothTrims(string source, Brep parent, BrepEdge edge)
+    private (int, int) SmoothTrims(string source, BrepEdge edge)
     {
         var key = (source, edge.EdgeIndex);
         if (smooth.TryGetValue(key, out var pair)) return pair;
         var ids = edge.TrimIndices();
-        if (ids.Length == 2 && edge.IsSmoothManifoldEdge(angle))
-        {
-            var trims = parent.Trims;
-            pair = (trims[ids[0]], trims[ids[1]]);
-        }
+        pair = ids.Length == 2 && edge.IsSmoothManifoldEdge(angle) ? (ids[0], ids[1]) : (-1, -1);
         smooth.Add(key, pair);
         return pair;
     }

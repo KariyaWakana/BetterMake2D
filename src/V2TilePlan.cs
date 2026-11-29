@@ -152,7 +152,10 @@ internal sealed class V2TileSchedule
                     clear = possible[i] == id || upper[i] < minimum - 2 * fit;
                 if (!clear) continue;
                 if (!covers.TryGetValue(id, out var cover))
-                    covers.Add(id, cover = PlanarCover.Create(face.Face, face.Box, fit, camera.Perspective ? camera : null));
+                {
+                    using var native = face.RentFace();
+                    covers.Add(id, cover = PlanarCover.Create(native.Face, face.Box, fit, camera.Perspective ? camera : null));
+                }
                 if (cover?.Covers(area) == true) return id;
             }
             return -1;
@@ -170,7 +173,7 @@ internal sealed class V2TileSchedule
         }
 
         static long Weight(V2Face face) => face.Plane.HasValue ? 20 :
-            face.Triangles != null && face.Face == null ? Math.Max(512, face.Triangles.TriangleCount / 8) : 320;
+            face.Triangles != null && !face.HasBrep ? Math.Max(512, face.Triangles.TriangleCount / 8) : 320;
     }
 
     internal bool NeedsBoundary(int id) => boundaryOwners.Contains(id);

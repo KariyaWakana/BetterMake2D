@@ -72,18 +72,22 @@ internal sealed record DesktopView(bool Perspective, double Near, double Far, do
         var sections = Sections.Select(item => item.Plane).ToArray();
         if (Perspective)
             return new V2PerspectiveCamera(Near, Far, Focal, sections, Crop ? new Rect(Left, Bottom, Right, Top) : null);
-        var result = sections.ToList();
+        var frame = V2ClipPlanes.Empty;
         if (Crop)
         {
-            result.Add(new Plane(new Point3d(Left, 0, 0), -Vector3d.XAxis));
-            result.Add(new Plane(new Point3d(Right, 0, 0), Vector3d.XAxis));
-            result.Add(new Plane(new Point3d(0, Bottom, 0), -Vector3d.YAxis));
-            result.Add(new Plane(new Point3d(0, Top, 0), Vector3d.YAxis));
+            frame = new V2ClipPlanes(new[]
+            {
+                new Plane(new Point3d(Left, 0, 0), -Vector3d.XAxis),
+                new Plane(new Point3d(Right, 0, 0), Vector3d.XAxis),
+                new Plane(new Point3d(0, Bottom, 0), -Vector3d.YAxis),
+                new Plane(new Point3d(0, Top, 0), Vector3d.YAxis)
+            });
         }
         // Rhino's parallel viewport near/far planes are often display optimizations;
         // only perspective requires a bounded depth interval for defined projection.
-        var projection = new V2ParallelCamera(extent.Min.Z - 4 * tolerance, extent.Max.Z + 4 * tolerance, result);
-        return new DesktopProjection(projection, sections);
+        var projection = new V2ParallelCamera(extent.Min.Z - 4 * tolerance, extent.Max.Z + 4 * tolerance,
+            sections.Concat(frame.Planes).ToArray());
+        return new DesktopProjection(projection, sections, frame);
     }
 
     internal static DesktopView Capture(ViewportInfo view, Point3d target, Plane[] sections, bool crop)
@@ -96,10 +100,11 @@ internal sealed record DesktopView(bool Perspective, double Near, double Far, do
             left, right, bottom, top, sections.Select(plane => new DesktopPlane(plane)).ToArray(), crop);
     }
 
-    private sealed class DesktopProjection(IProjectionCamera core, Plane[] sections) : IProjectionCamera
+    private sealed class DesktopProjection(IProjectionCamera core, Plane[] sections, V2ClipPlanes frame) : IProjectionCamera
     {
         public bool Perspective => core.Perspective;
         public V2ClipPlanes Clips => core.Clips;
+        public V2ClipPlanes ViewClips => frame;
         public bool IsSection(Plane plane) => Array.IndexOf(sections, plane) >= 0;
         public Point2d Project(Point3d p) => core.Project(p);
         public Line ViewRay(Point2d p) => core.ViewRay(p);
@@ -186,7 +191,9 @@ internal static class DesktopData
     }
 
     internal static File3dm Snapshot(RhinoDoc doc, DesktopViewChoice choice, DesktopOptions options,
-        IReadOnlyCollection<RhinoObject> selected, out DesktopView camera, Action<int, int> progress = null)
+        IReadOnlyCollection<RhinoObject> selected, out DesktopView camera, Action<int, int> progress = null,
+        string partsFolder = null, Action<string> profile = null, long? archiveBudget = null,
+        Action<File3dm, string> writePart = null)
     {
         using var view = choice.ReadCamera();
         var toView = Transform.PlaneToPlane(new Plane(view.CameraLocation, view.CameraX, view.CameraY), Plane.WorldXY);
@@ -212,19 +219,42 @@ internal static class DesktopData
         }
         if (!extent.IsValid) return new File3dm();
         extent.Transform(toView);
-        var clip = camera.Camera(extent, doc.ModelAbsoluteTolerance).Clips;
-        var archive = new File3dm();
+        var projection = camera.Camera(extent, doc.ModelAbsoluteTolerance);
+        var clip = projection.Clips;
+        using var outputBounds = options.All ? null : new DesktopOutputBounds(projection, doc.ModelAbsoluteTolerance);
+        if (outputBounds != null)
+            foreach (var target in targets)
+            {
+                if (target.IsDeleted) continue;
+                var box = target.Geometry.GetBoundingBox(false);
+                box.Transform(toView);
+                if (box.IsValid && !clip.Discards(box)) outputBounds.Add(box);
+            }
+        int parts = 0, rejected = 0;
+        long currentBytes = 0, brepBytes = 0, budget = archiveBudget ?? DesktopSceneStorage.ArchiveBudget();
+        var archive = OpenArchive();
+        var retained = BoundingBox.Empty;
+        DesktopSceneStorage.Sample(profile, "snapshot start");
         try
         {
-            archive.Settings.ModelUnitSystem = doc.ModelUnitSystem;
-            archive.Settings.ModelAbsoluteTolerance = doc.ModelAbsoluteTolerance;
-            archive.Settings.ModelAngleToleranceRadians = doc.ModelAngleToleranceRadians;
             var layers = new Dictionary<int, int>();
             foreach (var obj in objects)
             {
                 if (!obj.IsDeleted)
                 {
                     bool output = ids.Contains(obj.Id);
+                    if (!output && outputBounds != null)
+                    {
+                        var box = obj.Geometry.GetBoundingBox(false);
+                        box.Transform(toView);
+                        if (box.IsValid && (clip.Discards(box) || !outputBounds.CouldOcclude(box)))
+                        {
+                            rejected++;
+                            completed++;
+                            Checkpoint();
+                            continue;
+                        }
+                    }
                     BetterMake2DCommand.Collect(obj, Transform.Identity, "", toView, collected, sourceLayers,
                         visibleMember: member =>
                         {
@@ -239,6 +269,17 @@ internal static class DesktopData
                         var bounds = item.Geometry.GetBoundingBox(false);
                         bounds.Transform(item.ToView);
                         if (!bounds.IsValid || clip.Discards(bounds)) continue;
+                        if (!output && outputBounds?.CouldOcclude(bounds) == false)
+                        {
+                            rejected++;
+                            continue;
+                        }
+                        long bytes = partsFolder == null ? 0 : Math.Max(512, (long)item.Geometry.MemoryEstimate());
+                        if (partsFolder != null && currentBytes > 0 && bytes > budget - currentBytes)
+                        {
+                            FlushPart();
+                            layers.Clear();
+                        }
                         using var copy = item.Geometry.Duplicate();
                         if (!copy.Transform(item.ToView)) throw new InvalidOperationException("Could not copy object " + item.Source);
                         using var attr = new ObjectAttributes { LayerIndex = MakeLayer(layer) };
@@ -247,6 +288,10 @@ internal static class DesktopData
                         attr.SetUserString("BetterMake2D.Opaque", item.Opaque ? "1" : "0");
                         if (output) attr.SetUserString(OutputKey, "1");
                         if (archive.Objects.Add(copy, attr) == Guid.Empty) throw new IOException("Could not write object " + item.Source);
+                        currentBytes += bytes;
+                        if (item.Geometry is not Mesh) brepBytes += bytes;
+                        retained.Union(bounds);
+                        if ((completed & 255) == 0) DesktopSceneStorage.Sample(profile, "snapshot geometry");
                     }
                     collected.Clear();
                     sourceLayers.Clear();
@@ -254,7 +299,21 @@ internal static class DesktopData
                 completed++;
                 Checkpoint();
             }
+            if (partsFolder != null && retained.IsValid)
+                DesktopSceneStorage.WriteIndex(partsFolder, parts, retained, rejected, brepBytes);
+            DesktopSceneStorage.Sample(profile, $"snapshot ready ({parts + 1} archives, {rejected} irrelevant occluders)");
             return archive;
+
+            void FlushPart()
+            {
+                Checkpoint();
+                DesktopSceneStorage.Sample(profile, $"snapshot write part {parts + 1}");
+                (writePart ?? DesktopSceneStorage.Write)(archive, Path.Combine(partsFolder, DesktopSceneIndex.PartName(parts++)));
+                DesktopSceneStorage.Sample(profile, "snapshot archive written");
+                archive.Dispose();
+                archive = OpenArchive();
+                currentBytes = 0;
+            }
         
             int MakeLayer(Layer layer)
             {
@@ -269,6 +328,14 @@ internal static class DesktopData
         }
         catch { archive.Dispose(); throw; }
 
+        File3dm OpenArchive()
+        {
+            var result = new File3dm();
+            result.Settings.ModelUnitSystem = doc.ModelUnitSystem;
+            result.Settings.ModelAbsoluteTolerance = doc.ModelAbsoluteTolerance;
+            result.Settings.ModelAngleToleranceRadians = doc.ModelAngleToleranceRadians;
+            return result;
+        }
     }
 
     internal static DesktopOptions LoadSettings(PersistentSettings settings)

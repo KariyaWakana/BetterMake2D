@@ -54,7 +54,11 @@ internal static class DesktopInteractive
 internal sealed class DesktopJob
 {
     private sealed record PaperReview(PaperExtent Extent, TaskCompletionSource<PaperExportSettings> Answer);
-    private sealed class WorkerMemoryLimitException() : InvalidOperationException("The drawing worker reached 4,608 MiB.");
+    private const long WorkerMemoryLimit = 4608L * 1024 * 1024;
+    private sealed class WorkerMemoryLimitException(long peakWorkingSet, long privateMemory, string checkpoint)
+        : InvalidOperationException($"The drawing worker reached 4,608 MiB. Peak working set: " +
+            $"{peakWorkingSet / 1048576.0:F1} MiB; private memory: {privateMemory / 1048576.0:F1} MiB. " +
+            $"Last worker checkpoint: {checkpoint}");
     private static DesktopJob current;
     internal static bool Running => current != null;
 
@@ -95,7 +99,9 @@ internal sealed class DesktopJob
             job.window.Show(doc);
             job.timer.Start();
             job.RefreshSnapshot();
-            snapshot = DesktopData.Snapshot(doc, view, options, selected, out var camera, job.SnapshotProgress);
+            Directory.CreateDirectory(path);
+            snapshot = DesktopData.Snapshot(doc, view, options, selected, out var camera, job.SnapshotProgress, path,
+                writePart: job.WriteSnapshotPart);
             if (snapshot.Objects.Count == 0)
             {
                 RhinoApp.WriteLine(job.T("当前范围没有可出图的几何。", "No eligible geometry in the current scope."));
@@ -104,7 +110,6 @@ internal sealed class DesktopJob
             job.bar.Indeterminate = true;
             job.phase.Text = job.T("正在保存场景快照…", "Saving the scene snapshot…");
             job.RefreshSnapshot();
-            Directory.CreateDirectory(path);
             job.StartWorker(snapshot, camera);
             snapshot = null;
             return Result.Success;
@@ -194,6 +199,25 @@ internal sealed class DesktopJob
         lastSnapshotRefresh = Stopwatch.GetTimestamp();
     }
 
+    private void WriteSnapshotPart(File3dm snapshot, string path)
+    {
+        phase.Text = T("正在保存一批场景几何…", "Saving a batch of scene geometry…");
+        var write = Task.Run(() => DesktopSceneStorage.Write(snapshot, path));
+        try
+        {
+            while (!write.IsCompleted)
+            {
+                RefreshSnapshot();
+                Thread.Sleep(25);
+            }
+        }
+        finally
+        {
+            // The native writer must release its archive before the caller can dispose it.
+            write.GetAwaiter().GetResult();
+        }
+    }
+
     private void StartWorker(File3dm snapshot, DesktopView camera)
     {
         task = Task.Run(async () =>
@@ -202,10 +226,7 @@ internal sealed class DesktopJob
             using (snapshot)
             {
                 stop.Token.ThrowIfCancellationRequested();
-                var archiveOptions = new File3dmWriteOptions { Version = 8 };
-                archiveOptions.EnableRenderMeshes(Rhino.DocObjects.ObjectType.Brep | Rhino.DocObjects.ObjectType.Extrusion, true);
-                if (!snapshot.Write(Path.Combine(workspace, "scene.3dm"), archiveOptions))
-                    throw new IOException("Could not save scene snapshot.");
+                DesktopSceneStorage.Write(snapshot, Path.Combine(workspace, "scene.3dm"));
             }
             stop.Token.ThrowIfCancellationRequested();
             File.WriteAllText(Path.Combine(workspace, "request.json"), JsonSerializer.Serialize(new DesktopRequest(options, camera)));
@@ -289,9 +310,15 @@ internal sealed class DesktopJob
     {
         using var process = new Process { StartInfo = start };
         var errors = new ConcurrentQueue<string>();
+        string lastCheckpoint = "Starting the worker";
         process.OutputDataReceived += (_, e) =>
         {
-            if (e.Data is string row && row.StartsWith("P|", StringComparison.Ordinal)) messages.Enqueue(row[2..]);
+            if (e.Data is string row && row.StartsWith("P|", StringComparison.Ordinal))
+            {
+                string checkpoint = row[2..];
+                Volatile.Write(ref lastCheckpoint, checkpoint);
+                messages.Enqueue(checkpoint);
+            }
         };
         process.ErrorDataReceived += (_, e) => { if (e.Data != null) errors.Enqueue(e.Data); };
         cancel.ThrowIfCancellationRequested();
@@ -304,8 +331,10 @@ internal sealed class DesktopJob
             {
                 await Task.Delay(400, cancel).ConfigureAwait(false);
                 process.Refresh();
-                if (monitorMemory && !process.HasExited && Math.Max(process.PeakWorkingSet64, process.PrivateMemorySize64) > 4608L * 1024 * 1024)
-                    throw new WorkerMemoryLimitException();
+                if (!monitorMemory || process.HasExited) continue;
+                long peakWorkingSet = process.PeakWorkingSet64, privateMemory = process.PrivateMemorySize64;
+                if (Math.Max(peakWorkingSet, privateMemory) > WorkerMemoryLimit)
+                    throw new WorkerMemoryLimitException(peakWorkingSet, privateMemory, Volatile.Read(ref lastCheckpoint));
             }
             process.WaitForExit();
             if (process.ExitCode != 0)
